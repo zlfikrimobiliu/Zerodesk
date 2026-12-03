@@ -1,5 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" fill="#0A0A0A"/>
-  <path fill="#FF6B9D" d="M26 6h4v24H6v-4h20V6z"/>
-  <path fill="#B9F73E" d="M6 6h20v6H13.6L26 26h-8L6 12V6zm0 20h9l3-4H6v4z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Illustrated Offset Shadow -->
+  <rect x="7" y="7" width="52" height="52" rx="14" fill="#2C2B28"/>
+  <!-- Pastel Sky Tile -->
+  <rect x="4" y="4" width="52" height="52" rx="14" fill="#C2E5EC" stroke="#2C2B28" stroke-width="3"/>
+  <!-- Retro Desktop Monitor Frame -->
+  <rect x="11" y="12" width="38" height="28" rx="5" fill="#FAF5E8" stroke="#2C2B28" stroke-width="2.8"/>
+  <!-- Mint Screen -->
+  <rect x="15" y="16" width="30" height="20" rx="2.5" fill="#C4ECD6" stroke="#2C2B28" stroke-width="2.2"/>
+  <!-- Mini Window inside Screen -->
+  <rect x="18" y="19" width="14" height="10" rx="1.8" fill="#FFFDF7" stroke="#2C2B28" stroke-width="1.8"/>
+  <line x1="18" y1="22.5" x2="32" y2="22.5" stroke="#2C2B28" stroke-width="1.6"/>
+  <!-- Butter Remote Cursor Arrow -->
+  <path d="M31 23 L42 27.5 L37.5 29.5 L39.5 34 L36.5 35.3 L34.5 30.8 L31 33.5 Z" fill="#F6D992" stroke="#2C2B28" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Monitor Stand -->
+  <path d="M25 40 L23 47 H37 L35 40 Z" fill="#F4B89B" stroke="#2C2B28" stroke-width="2.5" stroke-linejoin="round"/>
+  <line x1="19" y1="47" x2="41" y2="47" stroke="#2C2B28" stroke-width="3" stroke-linecap="round"/>
 </svg>

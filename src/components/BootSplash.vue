@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, onUnmounted, ref } from 'vue'
+import BrandLogo from './BrandLogo.vue'
 import OsIcon from './OsIcon.vue'
 
 const STEPS = [
@@ -58,7 +59,7 @@ onUnmounted(() => {
       <div class="welcome-mark">
         <span class="welcome-ring"></span>
         <span class="welcome-ring welcome-ring--2"></span>
-        <div class="brand-mark brand-mark--lg">Z</div>
+        <BrandLogo :size="58" style="position: relative; z-index: 2" />
       </div>
       <h1>ZeroDesk</h1>
       <p class="welcome-tag">Menyiapkan console superadmin</p>

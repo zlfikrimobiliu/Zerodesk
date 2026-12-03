@@ -344,6 +344,8 @@ export async function createSession(deviceId, extras = {}) {
     quality: bodyExtras.quality || 'auto',
   }
   if (bodyExtras.access) payload.access = bodyExtras.access
+  if (bodyExtras.partnerId) payload.partnerId = bodyExtras.partnerId
+  if (bodyExtras.password) payload.password = bodyExtras.password
 
   try {
     let data
@@ -394,6 +396,53 @@ export async function deleteSessionLogs() {
 
 export function agentDownloadUrl(os) {
   return `${API_BASE}/api/v1/agents/downloads/${os}`
+}
+
+export function agentPublicDownloadUrl(packOrFilename) {
+  if (packOrFilename && typeof packOrFilename === 'object') {
+    if (packOrFilename.url && /^https?:\/\//i.test(packOrFilename.url)) {
+      return packOrFilename.url
+    }
+    const fname = String(packOrFilename.filename || '').trim()
+    if (fname) return `${API_BASE}/downloads/${encodeURIComponent(fname)}`
+  }
+  const fname = String(packOrFilename || '').trim()
+  return fname ? `${API_BASE}/downloads/${encodeURIComponent(fname)}` : ''
+}
+
+export async function copyTextToClipboard(text) {
+  const str = String(text || '').trim()
+  if (!str) return false
+  try {
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('local_clipboard_write', { item: { kind: 'text', text: str } })
+      return true
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str)
+      return true
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = str
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+    return true
+  } catch {
+    return false
+  }
 }
 
 export async function fetchAgentDownloads() {
@@ -464,7 +513,7 @@ export async function uploadAgent(os, file, onProgress) {
   const token = localStorage.getItem('rd_token')
   const form = new FormData()
   form.append('file', file)
-  form.append('version', '0.3.7')
+  form.append('version', '0.4.2')
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()

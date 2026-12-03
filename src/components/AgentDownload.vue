@@ -1,6 +1,11 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { downloadAgent, fetchAgentDownloads } from '../api/client'
+import {
+  agentPublicDownloadUrl,
+  copyTextToClipboard,
+  downloadAgent,
+  fetchAgentDownloads,
+} from '../api/client'
 import OsIcon from './OsIcon.vue'
 
 const PACKAGES = [
@@ -27,6 +32,7 @@ const PACKAGES = [
 const selectedOs = ref('windows')
 const catalog = ref([])
 const loading = ref(false)
+const copied = ref(false)
 const error = ref('')
 
 onMounted(async () => {
@@ -40,8 +46,21 @@ onMounted(async () => {
 const current = computed(() => {
   const base = PACKAGES.find((p) => p.os === selectedOs.value)
   const extra = catalog.value.find((p) => p.os === selectedOs.value) || {}
-  return { ...base, ...extra }
+  const merged = { ...base, ...extra }
+  merged.publicUrl = agentPublicDownloadUrl(merged)
+  return merged
 })
+
+async function onCopyLink() {
+  if (!current.value?.publicUrl) return
+  const ok = await copyTextToClipboard(current.value.publicUrl)
+  if (ok) {
+    copied.value = true
+    setTimeout(() => {
+      copied.value = false
+    }, 2200)
+  }
+}
 
 async function onDownload() {
   error.value = ''
@@ -62,7 +81,7 @@ async function onDownload() {
       <h3>Unduh agent</h3>
       <p class="muted">
         Pilih OS dulu. Satu aplikasi client per OS, dipakai banyak user.
-        Setelah install, device muncul di tabel ini dengan MAC, IP lokal, dan koordinat.
+        Salin link di bawah untuk dibagikan ke klien, atau klik Unduh.
       </p>
     </div>
     <div class="dl-os">
@@ -80,15 +99,27 @@ async function onDownload() {
     </div>
     <div class="dl-meta">
       <span>{{ current.filename }}</span>
-      <span>{{ current.hint }}</span>
+      <span class="mono" style="font-size: 11px; word-break: break-all">
+        {{ current.ready === false ? current.hint : current.publicUrl }}
+      </span>
     </div>
     <p v-if="current.ready === false" class="form-error">
       Installer {{ current.label }} belum di-upload.
       Unggah dari menu <router-link class="text-link" :to="{ name: 'apps' }">Apps</router-link>.
     </p>
     <p v-if="error" class="form-error">{{ error }}</p>
-    <button class="btn btn--pink" type="button" :disabled="loading" @click="onDownload">
-      {{ loading ? 'Mengunduh...' : 'Unduh ' + current.label }}
-    </button>
+    <div style="display: flex; gap: 8px; align-items: center">
+      <button
+        v-if="current.ready !== false"
+        class="btn btn--lime"
+        type="button"
+        @click="onCopyLink"
+      >
+        {{ copied ? 'Link Tersalin!' : 'Salin Link' }}
+      </button>
+      <button class="btn btn--pink" type="button" :disabled="loading" @click="onDownload">
+        {{ loading ? 'Mengunduh...' : 'Unduh ' + current.label }}
+      </button>
+    </div>
   </section>
 </template>

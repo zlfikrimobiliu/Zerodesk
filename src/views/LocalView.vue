@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import LocalFileModal from '../components/LocalFileModal.vue'
 import LocalPcPreview from '../components/LocalPcPreview.vue'
 import { isPrivateIp } from '../api/relay'
 import {
@@ -49,6 +50,7 @@ const editingCompany = ref(false)
 const editingPcId = ref('')
 const didAutoPick = ref(false)
 const pending = ref(null)
+const fileModalPc = ref(null)
 let probeTimer = 0
 
 const selected = computed(() => companies.value.find((c) => c.id === selectedId.value) || null)
@@ -109,8 +111,16 @@ async function mapPool(items, limit, fn) {
 }
 
 async function refreshNet() {
+  if (probing.value || fileModalPc.value) return
   consoleIps.value = await listConsoleIpv4()
   if (!companies.value.length) return
+  if (!selectedId.value) {
+    const match = companies.value.find((c) => companyOnThisLan(c, consoleIps.value)) || companies.value[0]
+    if (match) {
+      selectedId.value = match.id
+      didAutoPick.value = true
+    }
+  }
   probing.value = true
   try {
     const seen = new Set()
@@ -123,11 +133,11 @@ async function refreshNet() {
     for (const pc of selected.value?.pcs || []) pushPc(pc)
     for (const company of companies.value) {
       if (company.id === selectedId.value) continue
-      for (const pc of (company.pcs || []).slice(0, 2)) pushPc(pc)
+      for (const pc of company.pcs || []) pushPc(pc)
     }
-    await mapPool(targets, 10, async (pc) => {
+    await mapPool(targets, 6, async (pc) => {
       probes[pc.id] = await probeTcp(pc.ip, pc.port)
-      if (probes[pc.id]?.ok || !pc.mac) await rememberMac(pc)
+      if (probes[pc.id]?.ok && !pc.mac) await rememberMac(pc)
     })
   } finally {
     probing.value = false
@@ -333,6 +343,43 @@ async function openPcWindow(pc, company) {
   }
 }
 
+function openFileManager(pc) {
+  error.value = ''
+  hint.value = ''
+  if (!isLocalVncApp()) {
+    error.value = 'Buka aplikasi desktop ZeroDesk (Tauri) di PC superadmin untuk akses File & Disk LAN.'
+    return
+  }
+  fileModalPc.value = pc
+}
+
+function onUpdateFileCreds(creds) {
+  if (!fileModalPc.value || !selected.value) return
+  const patch = {
+    winUser: creds.winUser,
+    winPassword: creds.winPassword,
+  }
+  if (creds.password != null && creds.password !== '') {
+    patch.password = creds.password
+  }
+  updatePc(selected.value.id, fileModalPc.value.id, patch)
+  fileModalPc.value = {
+    ...fileModalPc.value,
+    ...patch,
+  }
+}
+
+function onFileAudit(text) {
+  if (!fileModalPc.value) return
+  addEvent({
+    type: 'file_crud',
+    text,
+    pcName: fileModalPc.value.name,
+    companyName: officeName(),
+    operator: operatorName(),
+  })
+}
+
 function onPcContext(event, pc, company) {
   event.preventDefault()
   openPcWindow(pc, company)
@@ -389,13 +436,12 @@ async function fetchFormMac() {
 }
 
 function cancelPending() {
-  if (powerId.value) return
   pending.value = null
 }
 
 async function confirmPending() {
   const job = pending.value
-  if (!job || powerId.value) return
+  if (!job) return
   pending.value = null
   if (job.kind === 'drop-company') {
     const id = selected.value?.id
@@ -486,6 +532,15 @@ async function runWake(pc) {
       companyName: officeName(),
       operator: operatorName(),
     })
+  } catch (err) {
+    error.value = err.message || `Gagal hidupkan ${pc.name}.`
+    powerId.value = ''
+    return
+  }
+  powerId.value = ''
+
+  // Poll boot status in the background without blocking other PC actions
+  ;(async () => {
     for (let i = 0; i < 12; i += 1) {
       await new Promise((resolve) => window.setTimeout(resolve, 2500))
       const result = await probeTcp(pc.ip, pc.port)
@@ -498,11 +553,7 @@ async function runWake(pc) {
       hint.value = `Menunggu ${pc.name} nyala… (${i + 1}/12)`
     }
     hint.value = `Paket WOL sudah dikirim ke ${pc.name}. Jika belum nyala, cek Wake on LAN di BIOS dan kabel LAN.`
-  } catch (err) {
-    error.value = err.message || `Gagal hidupkan ${pc.name}.`
-  } finally {
-    powerId.value = ''
-  }
+  })()
 }
 
 watch(
@@ -684,12 +735,20 @@ function onPendingEsc(event) {
                 </p>
                 <div class="local-monitor__actions">
                   <button
-                    class="btn btn--sm btn--yellow is-wide"
+                    class="btn btn--sm btn--lime is-wide"
                     type="button"
                     :disabled="connectingId === pc.id"
                     @click="openPcWindow(pc, selected)"
                   >
                     {{ connectingId === pc.id ? 'Membuka…' : 'Hubungkan' }}
+                  </button>
+                  <button
+                    class="btn btn--sm btn--cyan is-wide"
+                    type="button"
+                    title="Lihat & CRUD file/folder Disk C:, D:, dll. langsung dari luar"
+                    @click="openFileManager(pc)"
+                  >
+                    File / Disk
                   </button>
                   <button
                     v-if="!isOnline(pc)"
@@ -702,7 +761,7 @@ function onPendingEsc(event) {
                   </button>
                   <template v-else>
                     <button
-                      class="btn btn--sm"
+                      class="btn btn--sm btn--yellow"
                       type="button"
                       :disabled="Boolean(powerId)"
                       @click="askPower(pc, 'reboot')"
@@ -775,6 +834,15 @@ function onPendingEsc(event) {
         </section>
       </div>
     </div>
+
+    <LocalFileModal
+      v-if="fileModalPc"
+      :pc="fileModalPc"
+      :company-name="selected?.name || ''"
+      @close="fileModalPc = null"
+      @update-creds="onUpdateFileCreds"
+      @audit="onFileAudit"
+    />
 
     <Teleport to="body">
       <div

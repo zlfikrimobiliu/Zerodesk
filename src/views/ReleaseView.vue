@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { getVersion } from '@tauri-apps/api/app'
-import { uploadConsoleRelease } from '../api/client'
+import { copyTextToClipboard, uploadConsoleRelease } from '../api/client'
 import { bumpPatch, fetchPublishedLatest, isNewerVersion } from '../api/consoleUpdate'
 
 const published = ref(null)
-const appVersion = ref('0.1.3')
-const version = ref('0.1.3')
+const copiedUrl = ref(false)
+const appVersion = ref('0.1.9')
+const version = ref('0.1.9')
 const notes = ref('')
 const file = ref(null)
 const loading = ref(true)
@@ -51,6 +52,17 @@ function formatSize(bytes) {
   if (!Number.isFinite(n) || n <= 0) return '—'
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function onCopyPublishedUrl() {
+  if (!published.value?.url) return
+  const ok = await copyTextToClipboard(published.value.url)
+  if (ok) {
+    copiedUrl.value = true
+    setTimeout(() => {
+      copiedUrl.value = false
+    }, 2200)
+  }
 }
 
 async function onUpload() {
@@ -124,7 +136,12 @@ async function onUpload() {
         <template v-if="published">
           <div class="kv" style="margin-bottom: 8px"><b>Versi</b>{{ published.version }}</div>
           <div class="kv" style="margin-bottom: 8px"><b>File</b>{{ published.filename || '—' }}</div>
-          <div class="kv" style="margin-bottom: 8px"><b>URL</b><span class="mono">{{ published.url }}</span></div>
+          <div class="kv" style="margin-bottom: 8px"><b>URL</b><span class="mono" style="word-break: break-all">{{ published.url }}</span></div>
+          <div style="margin-bottom: 10px">
+            <button class="btn btn--sm btn--lime" type="button" @click="onCopyPublishedUrl">
+              {{ copiedUrl ? 'Link Tersalin!' : 'Salin Link' }}
+            </button>
+          </div>
           <p v-if="published.notes" class="muted">{{ published.notes }}</p>
         </template>
         <p v-else class="muted">Belum ada rilis. <code>GET /console/latest.json</code> masih 404 — itu normal sampai upload pertama.</p>

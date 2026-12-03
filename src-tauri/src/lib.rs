@@ -1,6 +1,9 @@
+mod clipboard;
 mod console_update;
+mod local_fs;
 mod local_vnc;
 mod os_keys;
+mod tightvnc_ft;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -12,6 +15,9 @@ pub fn run() {
       grab_os_keys,
       ungrab_os_keys,
       save_download,
+      clipboard::clipboard_read_item,
+      clipboard::clipboard_write_item,
+      local_fs::local_fs_op,
       console_update::console_latest,
       console_update::install_console_update,
       local_vnc::local_ipv4_list,
@@ -48,14 +54,18 @@ fn ungrab_os_keys() {
 }
 
 #[tauri::command]
-fn save_download(default_name: String, data: Vec<u8>) -> Result<String, String> {
-  let path = rfd::FileDialog::new()
-    .set_title("Simpan agent")
-    .set_file_name(&default_name)
-    .save_file()
-    .ok_or_else(|| "Dibatalkan".to_string())?;
-  std::fs::write(&path, data).map_err(|e| e.to_string())?;
-  Ok(path.to_string_lossy().into_owned())
+async fn save_download(default_name: String, data: Vec<u8>) -> Result<String, String> {
+  tauri::async_runtime::spawn_blocking(move || {
+    let path = rfd::FileDialog::new()
+      .set_title("Simpan file")
+      .set_file_name(&default_name)
+      .save_file()
+      .ok_or_else(|| "Dibatalkan".to_string())?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+  })
+  .await
+  .map_err(|e| e.to_string())?
 }
 
 fn maps_url_allowed(url: &str) -> bool {

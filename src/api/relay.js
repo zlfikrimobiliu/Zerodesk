@@ -133,9 +133,70 @@ export function connectRelay(session, handlers, extras = {}) {
   }
   let cancelled = false
   let gen = 0
+  let lanProbing = false
+  let lanTimer = 0
+  const ip = extras.lanIp
+  const port = extras.lanPort
+  const canTryLan = isPrivateIp(ip)
+
+  const attachLan = (lanWs) => {
+    if (cancelled) {
+      lanWs?.close()
+      return
+    }
+    const my = ++gen
+    try {
+      active.close()
+    } catch {
+      /* ignore */
+    }
+    const wrapped = {
+      ...handlers,
+      onStatus(s) {
+        if (my !== gen) return
+        handlers.onStatus?.(s)
+        if (s === 'closed' && !cancelled && my === gen) {
+          attachRelay()
+          scheduleLanProbe(1200, 6)
+        }
+      },
+    }
+    active = bindSocket(lanWs, session, wrapped, 'lan')
+  }
+
+  const probeLanOnce = async () => {
+    if (cancelled || !canTryLan || active.path === 'lan' || lanProbing) return false
+    lanProbing = true
+    try {
+      const lan = await openOnce(lanSocketUrl(session, ip, port), 650)
+      if (cancelled || active.path === 'lan') {
+        lan?.close()
+        return false
+      }
+      if (lan && lan.readyState === WebSocket.OPEN) {
+        attachLan(lan)
+        return true
+      }
+    } finally {
+      lanProbing = false
+    }
+    return false
+  }
+
+  const scheduleLanProbe = (delayMs = 400, remaining = 15) => {
+    if (cancelled || !canTryLan || remaining <= 0 || active.path === 'lan') return
+    window.clearTimeout(lanTimer)
+    lanTimer = window.setTimeout(async () => {
+      if (cancelled || active.path === 'lan') return
+      const ok = await probeLanOnce()
+      if (!ok && !cancelled && active.path !== 'lan') {
+        scheduleLanProbe(900, remaining - 1)
+      }
+    }, delayMs)
+  }
 
   const attachRelay = () => {
-    if (cancelled) return
+    if (cancelled || active.path === 'lan') return
     const my = ++gen
     try {
       active.close()
@@ -145,12 +206,19 @@ export function connectRelay(session, handlers, extras = {}) {
     const pub = new WebSocket(relaySocketUrl(session))
     const wrapped = {
       ...handlers,
+      onJson(msg) {
+        if (my !== gen) return
+        if (msg?.type === 'agent.hello' && canTryLan && active.path !== 'lan') {
+          scheduleLanProbe(80, 10)
+        }
+        handlers.onJson?.(msg)
+      },
       onStatus(s) {
         if (my !== gen) return
         handlers.onStatus?.(s)
         if (s === 'closed' && !cancelled && my === gen) {
           window.setTimeout(() => {
-            if (!cancelled && my === gen) attachRelay()
+            if (!cancelled && my === gen && active.path !== 'lan') attachRelay()
           }, 900)
         }
       },
@@ -158,28 +226,10 @@ export function connectRelay(session, handlers, extras = {}) {
     active = bindSocket(pub, session, wrapped, 'relay')
   }
 
-  ;(async () => {
-    const ip = extras.lanIp
-    const port = extras.lanPort
-    const consoleIp = extras.consoleIp
-    const lanLikely =
-      isPrivateIp(ip) && (!consoleIp || sameIpv4Subnet(ip, consoleIp))
-    if (lanLikely) {
-      const lan = await openOnce(lanSocketUrl(session, ip, port), 700)
-      if (cancelled) {
-        lan?.close()
-        return
-      }
-      if (lan && lan.readyState === WebSocket.OPEN) {
-        active = bindSocket(lan, session, handlers, 'lan')
-        return
-      }
-    } else if (isPrivateIp(ip) && consoleIp) {
-      handlers.onPath?.('relay')
-    }
-    if (cancelled) return
-    attachRelay()
-  })()
+  attachRelay()
+  if (canTryLan) {
+    scheduleLanProbe(100, 16)
+  }
 
   return {
     send(obj) {
@@ -187,6 +237,7 @@ export function connectRelay(session, handlers, extras = {}) {
     },
     close() {
       cancelled = true
+      window.clearTimeout(lanTimer)
       active.close()
     },
   }

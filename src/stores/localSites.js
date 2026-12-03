@@ -10,6 +10,20 @@ function emptyState() {
   return { companies: [] }
 }
 
+function normalizePc(p) {
+  return {
+    id: p.id || uid('pc'),
+    name: String(p.name || '').trim() || 'PC',
+    ip: String(p.ip || '').trim(),
+    port: Number(p.port) > 0 ? Number(p.port) : 5900,
+    password: String(p.password || ''),
+    mac: String(p.mac || '').trim().toUpperCase(),
+    winUser: String(p.winUser || ''),
+    winPassword: String(p.winPassword || ''),
+    notes: String(p.notes || ''),
+  }
+}
+
 function load() {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) || 'null')
@@ -20,19 +34,7 @@ function load() {
         name: String(c.name || '').trim() || 'Perusahaan',
         subnet: String(c.subnet || '').trim(),
         notes: String(c.notes || ''),
-        pcs: Array.isArray(c.pcs)
-          ? c.pcs.map((p) => ({
-              id: p.id || uid('pc'),
-              name: String(p.name || '').trim() || 'PC',
-              ip: String(p.ip || '').trim(),
-              port: Number(p.port) > 0 ? Number(p.port) : 5900,
-              password: String(p.password || ''),
-              mac: String(p.mac || '').trim().toUpperCase(),
-              winUser: String(p.winUser || ''),
-              winPassword: String(p.winPassword || ''),
-              notes: String(p.notes || ''),
-            }))
-          : [],
+        pcs: Array.isArray(c.pcs) ? c.pcs.map(normalizePc) : [],
       })),
     }
   } catch {

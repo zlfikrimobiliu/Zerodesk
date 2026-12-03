@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { isLocalVncApp, onLocalPowerPause, startLocalVnc, stopLocalVnc } from '../api/localVnc'
 
-const MAX_STREAMS = 6
+const MAX_STREAMS = 2
 let streamSlots = 0
 
 const props = defineProps({
@@ -12,12 +12,14 @@ const props = defineProps({
 
 const wrapEl = ref(null)
 const screenEl = ref(null)
+const snapshotUrl = ref('')
 const inView = ref(false)
 const status = ref('idle')
 let rfb = null
 let proxyId = null
 let gen = 0
 let retryTimer = 0
+let snapTimer = 0
 let io = null
 let holdingSlot = false
 let offPowerPause = null
@@ -31,12 +33,16 @@ function releaseSlot() {
 
 async function teardown() {
   window.clearTimeout(retryTimer)
+  window.clearTimeout(snapTimer)
   try {
     rfb?.disconnect()
   } catch {
     /* ignore */
   }
   rfb = null
+  if (screenEl.value) {
+    screenEl.value.innerHTML = ''
+  }
   const id = proxyId
   proxyId = null
   releaseSlot()
@@ -49,24 +55,44 @@ function shouldRun() {
   )
 }
 
+function captureSnapshotAndRelease(my) {
+  if (my !== gen) return
+  try {
+    const canvas = screenEl.value?.querySelector('canvas')
+    if (canvas && canvas.width > 8 && canvas.height > 8) {
+      snapshotUrl.value = canvas.toDataURL('image/jpeg', 0.72)
+      status.value = 'live'
+    }
+  } catch {
+    /* ignore */
+  }
+  teardown()
+  if (my === gen && shouldRun()) {
+    retryTimer = window.setTimeout(() => {
+      if (shouldRun()) connect()
+    }, 18000)
+  }
+}
+
 async function connect() {
   const my = ++gen
   await teardown()
   if (my !== gen) return
   if (!shouldRun()) {
-    status.value = props.live ? 'idle' : 'off'
+    if (!props.live) snapshotUrl.value = ''
+    status.value = props.live ? (snapshotUrl.value ? 'live' : 'idle') : 'off'
     return
   }
   if (streamSlots >= MAX_STREAMS) {
-    status.value = 'queued'
+    if (!snapshotUrl.value) status.value = 'queued'
     retryTimer = window.setTimeout(() => {
       if (shouldRun()) connect()
-    }, 1800)
+    }, 1200)
     return
   }
   holdingSlot = true
   streamSlots += 1
-  status.value = 'connecting'
+  if (!snapshotUrl.value) status.value = 'connecting'
   try {
     const started = await startLocalVnc(props.pc.ip, props.pc.port)
     if (my !== gen || !shouldRun()) {
@@ -97,21 +123,26 @@ async function connect() {
     rfb.addEventListener('connect', () => {
       if (my !== gen) return
       status.value = 'live'
+      window.clearTimeout(snapTimer)
+      snapTimer = window.setTimeout(() => {
+        captureSnapshotAndRelease(my)
+      }, 950)
     })
     rfb.addEventListener('disconnect', (ev) => {
       if (my !== gen || ev?.detail?.clean) return
-      status.value = 'error'
+      if (!snapshotUrl.value) status.value = 'error'
+      releaseSlot()
       retryTimer = window.setTimeout(() => {
         if (shouldRun()) connect()
-      }, 4000)
+      }, 8000)
     })
   } catch {
     releaseSlot()
     if (my !== gen) return
-    status.value = 'error'
+    if (!snapshotUrl.value) status.value = 'error'
     retryTimer = window.setTimeout(() => {
       if (shouldRun()) connect()
-    }, 5000)
+    }, 9000)
   }
 }
 
@@ -152,8 +183,14 @@ onUnmounted(() => {
 
 <template>
   <div ref="wrapEl" class="local-preview" :data-status="status">
+    <img
+      v-if="snapshotUrl && live"
+      :src="snapshotUrl"
+      alt=""
+      style="position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none"
+    />
     <div ref="screenEl" class="local-preview__rfb"></div>
-    <div v-if="status !== 'live'" class="local-preview__veil">
+    <div v-if="status !== 'live' && !snapshotUrl" class="local-preview__veil">
       <span v-if="!live">Offline</span>
       <span v-else-if="status === 'connecting' || status === 'queued'">Memuat…</span>
       <span v-else-if="status === 'error'">Tidak ada gambar</span>

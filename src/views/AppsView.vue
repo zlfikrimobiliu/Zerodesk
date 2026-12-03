@@ -1,6 +1,12 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { fetchAgentDownloads, uploadAgent } from '../api/client'
+import {
+  agentPublicDownloadUrl,
+  copyTextToClipboard,
+  downloadAgent,
+  fetchAgentDownloads,
+  uploadAgent,
+} from '../api/client'
 import OsIcon from '../components/OsIcon.vue'
 
 const PACKAGES = [
@@ -13,6 +19,8 @@ const catalog = ref([])
 const loading = ref(true)
 const error = ref('')
 const busyOs = ref('')
+const downloadingOs = ref('')
+const copiedOs = ref('')
 const progress = ref({})
 const message = ref({})
 const picks = ref({})
@@ -35,7 +43,9 @@ async function loadCatalog() {
 function itemOf(os) {
   const base = PACKAGES.find((p) => p.os === os)
   const extra = catalog.value.find((p) => p.os === os) || {}
-  return { ...base, ...extra }
+  const merged = { ...base, ...extra }
+  merged.publicUrl = agentPublicDownloadUrl(merged)
+  return merged
 }
 
 function formatSize(bytes) {
@@ -58,6 +68,33 @@ function onPick(os, event) {
   picks.value = { ...picks.value, [os]: file || null }
 }
 
+async function onCopyUrl(pack) {
+  if (!pack?.publicUrl) return
+  const ok = await copyTextToClipboard(pack.publicUrl)
+  if (ok) {
+    copiedOs.value = pack.os
+    message.value = { ...message.value, [pack.os]: `Link ${pack.label} disalin ke clipboard.` }
+    setTimeout(() => {
+      if (copiedOs.value === pack.os) copiedOs.value = ''
+    }, 2200)
+  } else {
+    message.value = { ...message.value, [pack.os]: 'Gagal menyalin link.' }
+  }
+}
+
+async function onDownload(pack) {
+  if (!pack?.ready) return
+  downloadingOs.value = pack.os
+  message.value = { ...message.value, [pack.os]: '' }
+  try {
+    await downloadAgent(pack.os, pack.filename)
+  } catch (err) {
+    message.value = { ...message.value, [pack.os]: err.message || 'Gagal mengunduh installer.' }
+  } finally {
+    downloadingOs.value = ''
+  }
+}
+
 async function onUpload(os) {
   const file = picks.value[os]
   if (!file) {
@@ -74,7 +111,7 @@ async function onUpload(os) {
     })
     const row = updated?.os
       ? updated
-      : { ...itemOf(os), ready: true, sizeBytes: file.size, version: updated?.version || '0.1.0' }
+      : { ...itemOf(os), ready: true, sizeBytes: file.size, version: updated?.version || '0.4.2' }
     catalog.value = catalog.value.filter((p) => p.os !== os).concat(row)
     picks.value = { ...picks.value, [os]: null }
     message.value = { ...message.value, [os]: `Terunggah: ${row.filename || file.name}` }
@@ -100,10 +137,9 @@ const cards = computed(() => PACKAGES.map((p) => itemOf(p.os)))
     <div class="workspace-header">
       <h2 class="workspace-title">Apps</h2>
       <p class="workspace-desc">
-        Upload installer agent dari sini. Setelah masuk server, tombol Unduh di Clients langsung hidup.
+        Upload installer agent dari sini. Setelah masuk server, link <b>URL</b> di bawah bisa langsung disalin &amp; dibagikan ke klien/karyawan agar mereka mengunduh sendiri, atau diunduh dari menu Clients.
         Build baru Windows: pilih <code>ZerologicAgent-windows-x64.exe</code> di AGENT-REMOTESYSTEM/dist, lalu <b>Ganti Windows</b>.
-        Linux: pilih <code>ZerologicAgent-linux-x64.AppImage</code> (Docker build, lihat README agent), lalu <b>Upload Linux</b>.
-        Karyawan Windows jalankan exe v0.3 (UAC). Karyawan Linux: <code>chmod +x</code> lalu jalankan AppImage di sesi desktop (X11).
+        Linux: pilih <code>ZerologicAgent-linux-x64.AppImage</code>, lalu <b>Ganti Linux</b>.
       </p>
     </div>
 
@@ -123,7 +159,31 @@ const cards = computed(() => PACKAGES.map((p) => itemOf(p.os)))
         </div>
         <div class="kv" style="margin-bottom: 8px"><b>Versi</b>{{ pack.version || '—' }}</div>
         <div class="kv" style="margin-bottom: 8px"><b>Ukuran</b>{{ formatSize(pack.sizeBytes) }}</div>
-        <div class="kv" style="margin-bottom: 14px"><b>SHA256</b><span class="mono">{{ shortHash(pack.sha256) }}</span></div>
+        <div class="kv" style="margin-bottom: 8px"><b>SHA256</b><span class="mono">{{ shortHash(pack.sha256) }}</span></div>
+        <div class="kv" style="margin-bottom: 12px">
+          <b>URL</b>
+          <span class="mono" style="word-break: break-all">{{ pack.ready ? pack.publicUrl : '—' }}</span>
+        </div>
+
+        <div v-if="pack.ready" style="display: flex; gap: 8px; margin-bottom: 12px">
+          <button
+            class="btn btn--sm btn--lime"
+            type="button"
+            style="flex: 1"
+            @click="onCopyUrl(pack)"
+          >
+            {{ copiedOs === pack.os ? 'Link Tersalin!' : 'Salin Link' }}
+          </button>
+          <button
+            class="btn btn--sm btn--pink"
+            type="button"
+            style="flex: 1"
+            :disabled="downloadingOs === pack.os"
+            @click="onDownload(pack)"
+          >
+            {{ downloadingOs === pack.os ? 'Mengunduh...' : 'Unduh ' + pack.label }}
+          </button>
+        </div>
 
         <label class="apps-drop">
           <input

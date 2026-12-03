@@ -2,17 +2,37 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { createSession, endSession } from '../api/client'
+import {
+  createChunkAssembler,
+  filesToClipboardItem,
+  readLocalClipboardItem,
+  sendChunkedJson,
+  writeLocalClipboardItem,
+} from '../api/clipboard'
+import { listConsoleIpv4 } from '../api/localVnc'
 import { connectRelay, sameIpv4Subnet } from '../api/relay'
 import OsIcon from '../components/OsIcon.vue'
 import { refreshLive, startLive, useLive } from '../stores/live'
 import { useUiZoom } from '../composables/useUiZoom'
 import { cityOf, formatMac, statusLabel } from '../utils/format'
+import {
+  cleanPartnerId,
+  deviceAccessPassword,
+  devicePartnerId,
+  devicePartnerIdDisplay,
+  formatPartnerId,
+} from '../utils/partnerId'
 
 const route = useRoute()
 const { zoom } = useUiZoom()
 const { devices } = useLive()
 const selectedId = ref(route.params.deviceId || '')
+const partnerIdInput = ref('')
+const passwordInput = ref('')
 const consoleIp = ref('')
+const consoleIps = ref([])
+const allowSelfControl = ref(false)
+const ptr = ref({ x: 0, y: 0, on: false })
 const quality = ref('high')
 const connecting = ref(false)
 const session = ref(null)
@@ -23,18 +43,21 @@ const viewerEl = ref(null)
 const stageEl = ref(null)
 const canvasEl = ref(null)
 const frameEl = ref(null)
+const ptrEl = ref(null)
 const fileInput = ref(null)
 const streamStatus = ref('')
 const streamPath = ref('')
 const gotFrame = ref(false)
 const streamLatency = ref(null)
-const ptr = ref({ x: 0, y: 0, on: false })
 const inputHeard = ref(false)
 const monitorHint = ref('')
 let relay = null
 let objectUrl = ''
 let paintBusy = false
 let pendingFrame = null
+let canvasCtx = null
+let cachedBox = null
+let cachedBoxAt = 0
 let moveRaf = 0
 let moveQueued = null
 let pingTimer = 0
@@ -42,6 +65,8 @@ let clickWatch = 0
 const connectWait = ref(0)
 let waitTimer = 0
 let sessionAbort = null
+let lastSyncedLocalSeq = 0
+let lastRemoteWrittenSeq = 0
 
 const access = ref({
   control: true,
@@ -55,7 +80,9 @@ const access = ref({
 const selected = computed(() => devices.value.find((d) => d.id === selectedId.value) || null)
 const isThisPc = computed(() => {
   const ip = selected.value?.ipLocal
-  return Boolean(ip && consoleIp.value && ip === consoleIp.value)
+  if (!ip) return false
+  if (consoleIp.value && ip === consoleIp.value) return true
+  return consoleIps.value.includes(ip)
 })
 const live = computed(() => Boolean(session.value))
 const pathLabel = computed(() => {
@@ -70,6 +97,11 @@ const pathLabel = computed(() => {
   return 'menghubungi...'
 })
 
+function hidePtr() {
+  ptr.value = { ...ptr.value, on: false }
+  if (ptrEl.value) ptrEl.value.style.display = 'none'
+}
+
 function closeRelay() {
   relay?.close()
   relay = null
@@ -77,7 +109,10 @@ function closeRelay() {
   streamStatus.value = ''
   streamPath.value = ''
   streamLatency.value = null
-  ptr.value = { x: 0, y: 0, on: false }
+  hidePtr()
+  cachedBox = null
+  cachedBoxAt = 0
+  canvasCtx = null
   inputHeard.value = false
   monitorHint.value = ''
   pendingFrame = null
@@ -106,13 +141,31 @@ async function flushPaint() {
       const bmp = await createImageBitmap(blob)
       const canvas = canvasEl.value
       if (canvas) {
-        if (canvas.width !== bmp.width) canvas.width = bmp.width
-        if (canvas.height !== bmp.height) canvas.height = bmp.height
-        canvas.getContext('2d').drawImage(bmp, 0, 0)
-        gotFrame.value = true
+        let sizeChanged = false
+        if (canvas.width !== bmp.width) {
+          canvas.width = bmp.width
+          sizeChanged = true
+        }
+        if (canvas.height !== bmp.height) {
+          canvas.height = bmp.height
+          sizeChanged = true
+        }
+        if (!canvasCtx || sizeChanged) {
+          canvasCtx =
+            canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+            canvas.getContext('2d')
+        }
+        canvasCtx.drawImage(bmp, 0, 0)
+        if (!gotFrame.value) {
+          gotFrame.value = true
+          nextTick(() => syncFrame())
+        }
         syncFrame()
       }
       bmp.close()
+      if (job.capturedAt > 0 && relay && session.value) {
+        relay.send({ type: 'frame.ack', sessionId: session.value.id, t: job.capturedAt })
+      }
     } catch {
       /* drop frame */
     }
@@ -125,8 +178,46 @@ function paintJpeg(bytes, capturedAt = 0) {
   flushPaint()
 }
 
+function handleIncomingClipboardMsg(msg) {
+  if (msg?.type === 'clipboard.item' && msg.item) {
+    if (msg.item.kind === 'empty') return true
+    writeLocalClipboardItem(msg.item).then((newSeq) => {
+      if (newSeq) {
+        lastRemoteWrittenSeq = newSeq
+        lastSyncedLocalSeq = newSeq
+      }
+      const label = msg.item.summary || msg.item.kind
+      hint.value = `Disalin dari remote ke PC ini (${label}). Tekan Ctrl+V di PC kamu untuk tempel.`
+    })
+    return true
+  }
+  if (msg?.type === 'clipboard.text') {
+    const text = String(msg.text || '')
+    if (!text) return true
+    writeLocalClipboardItem({ kind: 'text', text }).then((newSeq) => {
+      if (newSeq) {
+        lastRemoteWrittenSeq = newSeq
+        lastSyncedLocalSeq = newSeq
+      }
+      hint.value = 'Teks dari remote sudah di clipboard PC ini. Ctrl+V di sini untuk tempel.'
+    })
+    return true
+  }
+  if (msg?.type === 'clipboard.ack') {
+    hint.value = `Ditempel ke remote: ${msg.summary || 'berhasil'}.`
+    return true
+  }
+  return false
+}
+
 function openRelay(ses) {
   closeRelay()
+  readLocalClipboardItem().then((it) => {
+    lastSyncedLocalSeq = it.seq || 0
+  })
+  const assembleChunk = createChunkAssembler((fullMsg) => {
+    handleIncomingClipboardMsg(fullMsg)
+  })
   relay = connectRelay(
     ses,
     {
@@ -153,6 +244,8 @@ function openRelay(ses) {
       },
       onJpeg: paintJpeg,
       onJson(msg) {
+        if (assembleChunk(msg)) return
+        if (handleIncomingClipboardMsg(msg)) return
         if (msg?.type === 'pong') {
           const sent = Number(msg.t)
           if (!Number.isFinite(sent) || sent < 1e12) return
@@ -171,11 +264,6 @@ function openRelay(ses) {
             monitorHint.value = ''
           }
         }
-        if (msg?.type === 'clipboard.text') {
-          writeLocalClipboard(String(msg.text || '')).then(() => {
-            hint.value = 'Teks dari remote sudah di clipboard PC ini. Ctrl+V di sini untuk tempel.'
-          })
-        }
       },
       onError(msg) {
         hint.value = msg
@@ -186,6 +274,8 @@ function openRelay(ses) {
 }
 
 function syncFrame() {
+  cachedBox = null
+  cachedBoxAt = 0
   const stage = stageEl.value
   const frame = frameEl.value
   const canvas = canvasEl.value
@@ -222,23 +312,40 @@ function imageBox() {
 function normPos(event) {
   const img = imageBox()
   if (!img || img.w < 1 || img.h < 1) return { x: 0, y: 0, inside: false }
+  const inside =
+    event.clientX >= img.left &&
+    event.clientX <= img.left + img.w &&
+    event.clientY >= img.top &&
+    event.clientY <= img.top + img.h
   return {
     x: Math.min(1, Math.max(0, (event.clientX - img.left) / img.w)),
     y: Math.min(1, Math.max(0, (event.clientY - img.top) / img.h)),
-    inside: true,
+    inside,
   }
 }
 
 function updatePtr(event) {
   const img = imageBox()
-  if (!img) {
-    ptr.value = { x: 0, y: 0, on: false }
+  if (!img || !gotFrame.value) {
+    hidePtr()
     return
   }
-  ptr.value = {
-    x: Math.min(img.w - 1, Math.max(0, event.clientX - img.left)),
-    y: Math.min(img.h - 1, Math.max(0, event.clientY - img.top)),
-    on: true,
+  const inside =
+    event.clientX >= img.left &&
+    event.clientX <= img.left + img.w &&
+    event.clientY >= img.top &&
+    event.clientY <= img.top + img.h
+  if (!inside) {
+    hidePtr()
+    return
+  }
+  const x = Math.min(img.w - 1, Math.max(0, event.clientX - img.left))
+  const y = Math.min(img.h - 1, Math.max(0, event.clientY - img.top))
+  ptr.value = { x, y, on: true }
+  const el = ptrEl.value
+  if (el) {
+    if (el.style.display !== 'block') el.style.display = 'block'
+    el.style.transform = `translate3d(${x}px, ${y}px, 0)`
   }
 }
 
@@ -248,7 +355,7 @@ function onStageLeave(event) {
   if (stage && next && typeof next === 'object' && 'nodeType' in next && stage.contains(next)) {
     return
   }
-  ptr.value = { ...ptr.value, on: false }
+  hidePtr()
 }
 
 function sendInput(payload) {
@@ -257,26 +364,69 @@ function sendInput(payload) {
   relay.send(payload)
 }
 
-function deviceLabel(d) {
-  const ip = d?.ipLocal ? ` · ${d.ipLocal}` : ''
-  const self = d?.ipLocal && consoleIp.value && d.ipLocal === consoleIp.value ? ' · PC ini' : ''
-  return `${d.name}${ip} · ${statusLabel(d.status)}${self}`
+function isDeviceThisPc(d) {
+  const ip = d?.ipLocal
+  if (!ip) return false
+  if (consoleIp.value && ip === consoleIp.value) return true
+  return consoleIps.value.includes(ip)
 }
 
-function pickRemoteTarget(list, localIp) {
+function deviceLabel(d) {
+  const pid = devicePartnerIdDisplay(d)
+  const ip = d?.ipLocal ? ` · ${d.ipLocal}` : ''
+  const self = isDeviceThisPc(d) ? ' · PC ini' : ''
+  return `${d.name} (${pid})${ip} · ${statusLabel(d.status)}${self}`
+}
+
+function syncCredentialsFromSelected(fillPassword = false) {
+  const dev = selected.value
+  if (!dev) return
+  partnerIdInput.value = devicePartnerIdDisplay(dev)
+  if (fillPassword) {
+    passwordInput.value = deviceAccessPassword(dev)
+  }
+}
+
+function onPartnerIdInput(e) {
+  error.value = ''
+  const digits = cleanPartnerId(e.target.value)
+  partnerIdInput.value = digits ? formatPartnerId(digits) : ''
+  if (digits.length === 9) {
+    const match = devices.value.find((d) => devicePartnerId(d) === digits)
+    if (match && match.id !== selectedId.value) {
+      selectedId.value = match.id
+    }
+  }
+}
+
+function fillSelectedPassword() {
+  if (!selected.value) return
+  passwordInput.value = deviceAccessPassword(selected.value)
+  error.value = ''
+}
+
+function pickRemoteTarget(list) {
   const online = list.filter((d) => d.status && d.status !== 'offline')
   const pool = online.length ? online : list
   if (!pool.length) return ''
-  const notSelf = pool.find((d) => d.ipLocal && localIp && d.ipLocal !== localIp)
+  const notSelf = pool.find((d) => !isDeviceThisPc(d))
   return (notSelf || pool[0]).id
 }
 
 async function loadConsoleIp() {
   try {
+    const all = await listConsoleIpv4()
+    if (Array.isArray(all) && all.length) {
+      consoleIps.value = all
+      consoleIp.value = all[0]
+    }
     if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
       const { invoke } = await import('@tauri-apps/api/core')
       const ip = await invoke('local_ipv4')
-      if (ip) consoleIp.value = ip
+      if (ip) {
+        consoleIp.value = ip
+        if (!consoleIps.value.includes(ip)) consoleIps.value.push(ip)
+      }
     }
   } catch {
     /* browser / invoke belum siap */
@@ -376,14 +526,24 @@ function onWinBlur() {
 watch(
   () => route.params.deviceId,
   (id) => {
-    if (id) selectedId.value = id
+    if (id) {
+      selectedId.value = id
+      syncCredentialsFromSelected(false)
+    }
   },
 )
+
+watch(selectedId, () => {
+  syncCredentialsFromSelected(false)
+})
 
 watch(devices, (list) => {
   if (!selectedId.value) {
     const first = pickRemoteTarget(list, consoleIp.value)
     if (first) selectedId.value = first
+  }
+  if (selected.value && !partnerIdInput.value) {
+    syncCredentialsFromSelected(false)
   }
 })
 
@@ -435,8 +595,9 @@ function onKey(e) {
   }
   if (access.value.clipboard && chord && e.code === 'KeyV') {
     e.preventDefault()
-    if (e.type === 'keydown' && !e.repeat) pasteToRemote()
-    else sendKey(e, e.type === 'keydown')
+    if (e.type === 'keydown' && !e.repeat) {
+      handleCtrlVPaste(e)
+    }
     return
   }
   e.preventDefault()
@@ -455,7 +616,34 @@ function resetLink() {
 async function connect() {
   error.value = ''
   hint.value = ''
-  if (!selected.value) return
+  const digits = cleanPartnerId(partnerIdInput.value)
+  if (digits.length === 9) {
+    const match = devices.value.find((d) => devicePartnerId(d) === digits)
+    if (!match) {
+      error.value = `Partner ID ${formatPartnerId(digits)} tidak ditemukan.`
+      return
+    }
+    selectedId.value = match.id
+  }
+  if (!selected.value) {
+    error.value = 'Masukkan Partner ID atau pilih device terlebih dahulu.'
+    return
+  }
+  const expectedId = devicePartnerId(selected.value)
+  if (digits && digits !== expectedId) {
+    error.value = `Partner ID tidak cocok dengan device ${selected.value.name}.`
+    return
+  }
+  const enteredPw = String(passwordInput.value || '').trim()
+  const expectedPw = deviceAccessPassword(selected.value)
+  if (!enteredPw) {
+    error.value = `Masukkan Password Partner untuk ID ${devicePartnerIdDisplay(selected.value)}.`
+    return
+  }
+  if (enteredPw !== expectedPw) {
+    error.value = 'Password Partner salah. Cek Password di jendela ZeroDesk Agent PC target (atau menu 02 Clients).'
+    return
+  }
   connecting.value = true
   connectWait.value = 0
   window.clearInterval(waitTimer)
@@ -469,6 +657,8 @@ async function connect() {
     session.value = await createSession(selected.value.id, {
       quality: quality.value,
       access: { ...access.value },
+      partnerId: expectedId,
+      password: enteredPw,
       signal: sessionAbort.signal,
     })
     await nextTick()
@@ -550,19 +740,38 @@ function pickFile() {
   fileInput.value?.click()
 }
 
-function onFilePicked(e) {
-  const file = e.target.files?.[0]
-  e.target.value = ''
-  if (!file) return
-  hint.value = `Kirim "${file.name}" menunggu datachannel files (agent + relay).`
+async function onFilePicked(e) {
+  const files = e.target.files
+  if (!files || !files.length || !relay || !session.value) {
+    e.target.value = ''
+    return
+  }
+  hint.value = 'Mengirim file ke clipboard PC remote…'
+  try {
+    const item = await filesToClipboardItem(files)
+    e.target.value = ''
+    if (!item) return
+    sendChunkedJson((pkt) => relay?.send(pkt), {
+      type: 'clipboard.sync',
+      sessionId: session.value.id,
+      item,
+      autoPaste: true,
+    })
+    hint.value = `File (${item.summary}) dikirim ke PC remote & ditempel.`
+  } catch (err) {
+    e.target.value = ''
+    hint.value = err?.message || 'Gagal mengirim file.'
+  }
 }
 
 function onPointer(event, down) {
   if (!session.value) return
+  updatePtr(event)
+  const { x, y, inside } = normPos(event)
+  if (!inside) return
   event.preventDefault()
   stageEl.value?.focus()
-  updatePtr(event)
-  const { x, y } = normPos(event)
+  if (isThisPc.value && !allowSelfControl.value) return
   sendInput({
     type: 'input.mouse',
     x,
@@ -585,6 +794,7 @@ function onPointer(event, down) {
 function onMove(event) {
   if (!session.value) return
   updatePtr(event)
+  if (isThisPc.value && !allowSelfControl.value) return
   moveQueued = event
   if (!moveRaf) {
     moveRaf = requestAnimationFrame(() => {
@@ -592,7 +802,8 @@ function onMove(event) {
       const ev = moveQueued
       moveQueued = null
       if (!ev) return
-      const { x, y } = normPos(ev)
+      const { x, y, inside } = normPos(ev)
+      if (!inside) return
       sendInput({ type: 'input.move', x, y, sessionId: session.value.id })
     })
   }
@@ -606,53 +817,53 @@ function onWheel(event) {
   sendInput({ type: 'input.wheel', x, y, deltaY: event.deltaY, sessionId: session.value.id })
 }
 
-async function readLocalClipboard() {
-  try {
-    return (await navigator.clipboard.readText()) || ''
-  } catch {
-    return ''
-  }
-}
-
-async function writeLocalClipboard(text) {
-  try {
-    await navigator.clipboard.writeText(text || '')
-  } catch {
-    /* WebView kadang tolak clipboard */
-  }
-}
-
 function copyFromRemote() {
   window.setTimeout(() => {
     relay?.send({ type: 'clipboard.get', sessionId: session.value?.id })
-  }, 160)
-  hint.value = 'Menyalin dari remote…'
+  }, 180)
+  hint.value = 'Menyalin dari remote (teks / gambar / file)…'
+}
+
+async function handleCtrlVPaste(keyEvent) {
+  if (!relay || !session.value) return
+  const item = await readLocalClipboardItem()
+  const localChanged =
+    item &&
+    item.kind !== 'empty' &&
+    item.seq &&
+    item.seq !== lastSyncedLocalSeq &&
+    item.seq !== lastRemoteWrittenSeq
+
+  if (localChanged) {
+    lastSyncedLocalSeq = item.seq
+    hint.value = `Menempel ${item.summary || item.kind} dari PC ini ke remote…`
+    sendChunkedJson((pkt) => relay?.send(pkt), {
+      type: 'clipboard.sync',
+      sessionId: session.value.id,
+      item,
+      autoPaste: true,
+    })
+  } else {
+    sendKey(keyEvent, true)
+    sendKey(keyEvent, false)
+  }
 }
 
 async function pasteToRemote() {
-  const text = await readLocalClipboard()
-  if (!text) {
+  if (!relay || !session.value) return
+  const item = await readLocalClipboardItem()
+  if (!item || item.kind === 'empty') {
     hint.value = 'Clipboard PC ini kosong.'
     return
   }
-  sendInput({ type: 'clipboard.set', mime: 'text/plain', text, sessionId: session.value?.id })
-  sendInput({
-    type: 'input.key',
-    key: 'v',
-    code: 'KeyV',
-    down: true,
-    ctrlKey: true,
-    sessionId: session.value?.id,
+  lastSyncedLocalSeq = item.seq || lastSyncedLocalSeq
+  hint.value = `Menempel ${item.summary || item.kind} ke remote…`
+  sendChunkedJson((pkt) => relay?.send(pkt), {
+    type: 'clipboard.sync',
+    sessionId: session.value.id,
+    item,
+    autoPaste: true,
   })
-  sendInput({
-    type: 'input.key',
-    key: 'v',
-    code: 'KeyV',
-    down: false,
-    ctrlKey: true,
-    sessionId: session.value?.id,
-  })
-  hint.value = 'Tempel ke remote.'
 }
 
 async function copyClipboard() {
@@ -673,9 +884,45 @@ async function copyClipboard() {
 
     <div class="remote-grid">
       <aside class="panel" :style="{ zoom: zoom }">
-        <h3>Target</h3>
+        <h3>Control a Remote PC</h3>
+        <div class="field" style="margin-bottom: 10px">
+          <label>Partner ID</label>
+          <input
+            :value="partnerIdInput"
+            class="modern-input mono"
+            placeholder="119 905 635"
+            maxlength="11"
+            :disabled="connecting || !!session"
+            @input="onPartnerIdInput"
+            @keydown.enter.prevent="connect"
+          />
+        </div>
         <div class="field" style="margin-bottom: 12px">
-          <label>Device</label>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+            <label style="margin: 0">Password</label>
+            <button
+              v-if="selected && !session"
+              type="button"
+              class="text-link"
+              style="background: none; border: 0; padding: 0; font-size: 0.72rem; cursor: pointer"
+              title="Isi password paten client ini"
+              @click="fillSelectedPassword"
+            >
+              Isi otomatis
+            </button>
+          </div>
+          <input
+            v-model="passwordInput"
+            class="modern-input mono"
+            type="text"
+            placeholder="Masukkan password partner"
+            :disabled="connecting || !!session"
+            @keydown.enter.prevent="connect"
+          />
+        </div>
+
+        <div class="field" style="margin-bottom: 12px">
+          <label>Atau pilih Device</label>
           <select v-model="selectedId" class="modern-select" :disabled="connecting || session" @change="resetLink">
             <option v-if="!devices.length" value="">Belum ada agent</option>
             <option v-for="d in devices" :key="d.id" :value="d.id">
@@ -685,11 +932,11 @@ async function copyClipboard() {
         </div>
 
         <div v-if="selected" class="detail-grid" style="margin-bottom: 16px">
+          <div class="kv"><b>Partner ID</b><span class="mono">{{ devicePartnerIdDisplay(selected) }}</span></div>
           <div class="kv"><b>OS</b><OsIcon :os="selected.os" :size="20" /></div>
           <div class="kv"><b>User</b>{{ selected.userName }}</div>
           <div class="kv"><b>MAC</b><span class="mono">{{ formatMac(selected.macAddress) }}</span></div>
           <div class="kv"><b>IP lokal</b><span class="mono">{{ selected.ipLocal || '—' }}{{ isThisPc ? ' · PC ini' : '' }}</span></div>
-          <div class="kv"><b>Koordinat</b><span class="mono">{{ cityOf(selected) }}</span></div>
           <div class="kv"><b>Latency</b>{{ streamLatency != null ? streamLatency + ' ms' : '—' }}</div>
         </div>
 
@@ -773,7 +1020,7 @@ async function copyClipboard() {
             </button>
           </div>
         </div>
-        <input ref="fileInput" class="sr-only" type="file" @change="onFilePicked" />
+        <input ref="fileInput" class="sr-only" type="file" multiple @change="onFilePicked" />
         <span v-if="session" class="live-tag">SESSION</span>
         <div
           ref="stageEl"
@@ -799,8 +1046,9 @@ async function copyClipboard() {
             <div class="viewer__hit" aria-hidden="true"></div>
             <div
               v-show="gotFrame && ptr.on"
+              ref="ptrEl"
               class="viewer__ptr"
-              :style="{ transform: `translate(${ptr.x}px, ${ptr.y}px)` }"
+              :style="{ transform: `translate3d(${ptr.x}px, ${ptr.y}px, 0)` }"
             >
               <svg viewBox="0 0 24 32" aria-hidden="true">
                 <path fill="#B9F73E" stroke="#111" stroke-width="1.6" d="M1.2 1.2 L1.2 26.5 L7.2 21.2 L12.6 31 L16.4 29.2 L11 19.4 L21.8 19.4 Z" />

@@ -16,6 +16,11 @@ import {
   relativeTime,
   statusLabel,
 } from '../utils/format'
+import {
+  deviceAccessPassword,
+  devicePartnerId,
+  devicePartnerIdDisplay,
+} from '../utils/partnerId'
 
 const router = useRouter()
 const { loading, devices, tick, renameDevice, deleteDevice } = useLive()
@@ -48,7 +53,9 @@ const filtered = computed(() => {
     if (os.value !== 'all' && d.os !== os.value) return false
     if (status.value !== 'all' && d.status !== status.value) return false
     if (!needle) return true
-    const hay = `${d.name} ${d.hostname} ${d.userName} ${d.macAddress} ${d.ipLocal} ${cityOf(d)} ${addressOf(d)}`.toLowerCase()
+    const pid = devicePartnerId(d)
+    const pidDisp = devicePartnerIdDisplay(d)
+    const hay = `${d.name} ${d.hostname} ${d.userName} ${d.macAddress} ${d.ipLocal} ${pid} ${pidDisp} ${cityOf(d)} ${addressOf(d)}`.toLowerCase()
     return hay.includes(needle)
   })
 })
@@ -169,10 +176,10 @@ async function confirmDelete() {
           <thead>
             <tr>
               <th>Device</th>
+              <th>Partner ID</th>
+              <th>Password</th>
               <th>OS</th>
-              <th>MAC</th>
               <th>IP lokal</th>
-              <th>Koordinat</th>
               <th>Status</th>
               <th></th>
             </tr>
@@ -233,10 +240,10 @@ async function confirmDelete() {
                   <div class="muted">{{ d.userName || d.hostname }}</div>
                 </div>
               </td>
+              <td class="mono"><b>{{ devicePartnerIdDisplay(d) }}</b></td>
+              <td class="mono">{{ deviceAccessPassword(d) }}</td>
               <td><OsIcon :os="d.os" :size="20" /></td>
-              <td class="mono">{{ formatMac(d.macAddress) }}</td>
               <td class="mono">{{ d.ipLocal || '—' }}</td>
-              <td class="mono">{{ cityOf(d) }}</td>
               <td>
                 <span class="badge">
                   <i class="status-dot" :class="'status-' + d.status"></i>
@@ -277,6 +284,8 @@ async function confirmDelete() {
         <p v-if="!selected" class="muted">Pilih baris untuk lihat MAC, IP, dan koordinat lengkap.</p>
         <template v-else>
           <div class="detail-grid">
+            <div class="kv"><b>Partner ID</b><span class="mono">{{ devicePartnerIdDisplay(selected) }}</span></div>
+            <div class="kv"><b>Password</b><span class="mono">{{ deviceAccessPassword(selected) }}</span></div>
             <div class="kv"><b>Hostname</b>{{ selected.hostname }}</div>
             <div class="kv"><b>User login</b>{{ selected.userName }}</div>
             <div class="kv"><b>OS</b>{{ selected.osVersion }}</div>

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { invoke } from '@tauri-apps/api/core'
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { readLocalClipboardItem, writeLocalClipboardItem } from '../api/clipboard'
 import { isLocalVncApp, startLocalVnc, stopLocalVnc } from '../api/localVnc'
 import { useAuth } from '../stores/auth'
 import { useLocalAudit } from '../stores/localAudit'
@@ -21,6 +22,54 @@ let rfb = null
 let proxyId = null
 let closed = false
 let sessionId = null
+let lastSyncedSeq = 0
+let lastRemoteWrittenSeq = 0
+
+function makeFallbackArrowCursor() {
+  const rows = [
+    'X...............',
+    'XX..............',
+    'XOX.............',
+    'XOOX............',
+    'XOOOX...........',
+    'XOOOOX..........',
+    'XOOOOOX.........',
+    'XOOOOOOX........',
+    'XOOOOOOOX.......',
+    'XOOOOOOOOX......',
+    'XOOOOOOOOOX.....',
+    'XOOOOOOOOOOX....',
+    'XOOOOOOXXXXX....',
+    'XOOOXOOX........',
+    'XOOX.XOOX.......',
+    'XOX..XOOX.......',
+    'XX....XOOX......',
+    'X.....XOOX......',
+    '.......XX.......',
+  ]
+  const h = rows.length
+  const w = rows[0].length
+  const rgba = new Uint8Array(w * h * 4)
+  for (let y = 0; y < h; y += 1) {
+    const row = rows[y]
+    for (let x = 0; x < w; x += 1) {
+      const ch = row[x]
+      const i = (y * w + x) * 4
+      if (ch === 'X') {
+        rgba[i] = 15
+        rgba[i + 1] = 15
+        rgba[i + 2] = 15
+        rgba[i + 3] = 255
+      } else if (ch === 'O') {
+        rgba[i] = 185
+        rgba[i + 1] = 247
+        rgba[i + 2] = 62
+        rgba[i + 3] = 255
+      }
+    }
+  }
+  return { rgbaPixels: rgba, w, h, hotx: 0, hoty: 0 }
+}
 
 const pcId = computed(() => decodeURIComponent(String(route.params.pcId || '')))
 const found = computed(() => {
@@ -79,13 +128,33 @@ async function connect() {
     proxyId = started.id
     await nextTick()
     const { default: RFB } = await import('@novnc/novnc')
+    const arrow = makeFallbackArrowCursor()
+    if (RFB.cursors) {
+      RFB.cursors.dot = arrow
+      RFB.cursors.none = arrow
+    }
     const target = screenEl.value
     if (!target) throw new Error('Layar viewer belum siap.')
     target.innerHTML = ''
+    const initClip = await readLocalClipboardItem({ onlyText: true })
+    lastSyncedSeq = initClip.seq || 0
     rfb = new RFB(target, started.wsUrl, {
       credentials: row.pc.password ? { password: row.pc.password } : undefined,
       shared: true,
     })
+    rfb._shouldShowDotCursor = function () {
+      const img = this._cursorImage
+      if (!img || !img.rgbaPixels || !img.w || !img.h) return true
+      let opaque = 0
+      for (let i = 3; i < img.rgbaPixels.length; i += 4) {
+        if (img.rgbaPixels[i] > 32) {
+          opaque += 1
+          if (opaque >= 16) return false
+        }
+      }
+      return true
+    }
+    rfb.showDotCursor = true
     rfb.scaleViewport = true
     rfb.resizeSession = false
     rfb.addEventListener('credentialsrequired', () => {
@@ -106,7 +175,9 @@ async function connect() {
     })
     rfb.addEventListener('clipboard', (ev) => {
       const text = ev?.detail?.text
-      if (typeof text === 'string') writeLocalClipboard(text)
+      if (typeof text === 'string' && text) {
+        writeLocalClipboard(text)
+      }
     })
     rfb.addEventListener('disconnect', (ev) => {
       if (closed || ev?.detail?.clean) return
@@ -136,18 +207,10 @@ async function toggleFullscreen() {
 }
 
 async function writeLocalClipboard(text) {
-  try {
-    await navigator.clipboard.writeText(text || '')
-  } catch {
-    /* WebView kadang tolak clipboard */
-  }
-}
-
-async function readLocalClipboard() {
-  try {
-    return (await navigator.clipboard.readText()) || ''
-  } catch {
-    return ''
+  const newSeq = await writeLocalClipboardItem({ kind: 'text', text: text || '' })
+  if (newSeq) {
+    lastRemoteWrittenSeq = newSeq
+    lastSyncedSeq = newSeq
   }
 }
 
@@ -161,18 +224,36 @@ function sendCtrlV() {
 
 async function pasteLocalToRemote() {
   if (!rfb) return
-  const text = await readLocalClipboard()
-  rfb.clipboardPasteFrom(text)
-  window.setTimeout(sendCtrlV, 40)
+  const item = await readLocalClipboardItem({ onlyText: true })
+  if (item.kind === 'text' && item.text) {
+    lastSyncedSeq = item.seq || lastSyncedSeq
+    rfb.clipboardPasteFrom(item.text)
+    window.setTimeout(sendCtrlV, 60)
+  } else {
+    sendCtrlV()
+  }
+}
+
+async function syncLocalClipOnFocus() {
+  if (closed || !rfb) return
+  const item = await readLocalClipboardItem({ onlyText: true })
+  if (
+    item.kind === 'text' &&
+    item.text &&
+    item.seq &&
+    item.seq !== lastSyncedSeq &&
+    item.seq !== lastRemoteWrittenSeq
+  ) {
+    lastSyncedSeq = item.seq
+    rfb.clipboardPasteFrom(item.text)
+  }
 }
 
 function onClipKey(e) {
   if (closed || !rfb) return
   const chord = (e.ctrlKey || e.metaKey) && !e.altKey
-  if (!chord || e.code !== 'KeyV') return
-  e.preventDefault()
-  e.stopPropagation()
-  if (e.type === 'keydown' && !e.repeat) pasteLocalToRemote()
+  if (!chord || e.code !== 'KeyV' || e.type !== 'keydown' || e.repeat) return
+  syncLocalClipOnFocus()
 }
 
 function onFs() {
@@ -191,6 +272,7 @@ async function closeWindow() {
 onMounted(() => {
   document.addEventListener('fullscreenchange', onFs)
   window.addEventListener('keydown', onClipKey, true)
+  window.addEventListener('focus', syncLocalClipOnFocus)
   document.title = found.value
     ? `${found.value.company.name} · ${found.value.pc.name}`
     : 'Local TightVNC'
@@ -200,6 +282,7 @@ onMounted(() => {
 onUnmounted(() => {
   document.removeEventListener('fullscreenchange', onFs)
   window.removeEventListener('keydown', onClipKey, true)
+  window.removeEventListener('focus', syncLocalClipOnFocus)
   teardown()
 })
 </script>
